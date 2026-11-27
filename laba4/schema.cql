@@ -21,10 +21,12 @@ CREATE TABLE IF NOT EXISTS consumer_profile_state (
     meter_id TEXT,
     district_name TEXT,
     consumer_class TEXT,
+    contract_limit_kw DOUBLE,
     readings_count BIGINT,
     mean_power DOUBLE,
     std_power DOUBLE,
     max_power DOUBLE,
+    total_cost_uah DOUBLE,
     voltage_events INT,
     theft_events INT,
     last_seen TIMESTAMP,
@@ -36,6 +38,8 @@ CREATE TABLE IF NOT EXISTS window_aggregates (
     window_start TIMESTAMP,
     readings_count INT,
     total_consumption_kwh DOUBLE,
+    total_cost_uah DOUBLE,
+    contract_overloads INT,
     avg_voltage DOUBLE,
     min_voltage DOUBLE,
     max_voltage DOUBLE,
@@ -43,4 +47,3 @@ CREATE TABLE IF NOT EXISTS window_aggregates (
     PRIMARY KEY (district_name, window_start)
 ) WITH CLUSTERING ORDER BY (window_start DESC)
 AND default_time_to_live = 2592000;
-

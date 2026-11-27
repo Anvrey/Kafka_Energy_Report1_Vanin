@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from confluent_kafka import Producer
 
 TOPIC = "grid.raw"
+CONTRACTS_TOPIC = "grid.contracts"
 METERS_COUNT = 5000
 READING_STEP_SEC = 15
 DISTRICTS = [
@@ -33,10 +34,13 @@ def make_meters(rng):
         meters.append({
             "meter_id": f"LVIV-{i:05d}",
             "district": DISTRICTS[i % len(DISTRICTS)],
+            "consumer_class": "commercial" if commercial else "residential",
+            "contract_limit_kw": 15.0 if commercial else 5.0,
+            "base_rate_uah": 6.20 if commercial else 4.32,
             "base_kw": rng.uniform(4.0, 12.0) if commercial else rng.uniform(0.3, 1.5),
             "base_v": rng.gauss(228, 2),
         })
-    # 25 лічильників, на яких імітуємо крадіжку: споживання падає майже до нуля
+    # Група лічильників для імітації падіння активної потужності при крадіжці
     thieves = set(rng.sample(range(METERS_COUNT), 25))
     return meters, thieves
 
@@ -47,7 +51,7 @@ def make_reading(meter, ts, sim_minute, is_thief, rng):
     k = {"peak": 1.6, "day": 1.0, "night": 0.5}[zone]
     power = max(0.0, meter["base_kw"] * k + rng.gauss(0, 0.15))
     voltage = meter["base_v"] + rng.gauss(0, 2)
-    # відсотки показань мають відхилення напруги від норми 210-240 В
+    # Випадкові виходи напруги за межі норми від 210 до 240 В
     if rng.random() < 0.02:
         voltage = rng.choice([rng.uniform(195, 208), rng.uniform(242, 255)])
     pf = rng.uniform(0.82, 0.98)
@@ -72,10 +76,11 @@ def make_reading(meter, ts, sim_minute, is_thief, rng):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=25,
-                        help="кількість раундів, кожен раунд це по одному показанню від усіх 5000 лічильників")
+                        help="кількість раундів генерації для усіх 5000 лічильників")
     parser.add_argument("--pace", type=float, default=0.0,
-                        help="пауза між раундами в секундах, 0 означає максимально швидко")
+                        help="пауза між раундами в секундах")
     parser.add_argument("--topic", default=TOPIC)
+    parser.add_argument("--contracts-topic", default=CONTRACTS_TOPIC)
     args = parser.parse_args()
 
     producer = Producer({
@@ -87,6 +92,20 @@ def main():
 
     rng = random.Random(4)
     meters, thieves = make_meters(rng)
+
+    # Публікація довідника договорів споживачів для подальшого потокового join
+    for m in meters:
+        contract = {
+            "meter_id": m["meter_id"],
+            "district": m["district"],
+            "consumer_class": m["consumer_class"],
+            "contract_limit_kw": m["contract_limit_kw"],
+            "base_rate_uah": m["base_rate_uah"],
+        }
+        producer.produce(args.contracts_topic, key=m["meter_id"], value=json.dumps(contract))
+    producer.flush()
+    print(f"Надіслано {len(meters)} договорів у топік {args.contracts_topic} для Stream Table Join")
+
     start = datetime(2026, 11, 8, 17, 0, 0, tzinfo=timezone.utc)
 
     sent = 0

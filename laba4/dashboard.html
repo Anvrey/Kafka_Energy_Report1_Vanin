@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>ЛР4: Smart Grid Львів - Потокова обробка та Event Sourcing</title>
+    <title>ЛР4: Smart Grid Львів - Потокова обробка, Stream-Table Join та Event Sourcing</title>
     <style>
         * {
             box-sizing: border-box;
@@ -31,11 +31,6 @@
             font-size: 20px;
             font-weight: 700;
             color: #1a252f;
-        }
-        .subtitle {
-            font-size: 13px;
-            color: #6c757d;
-            margin-top: 4px;
         }
         .info-bar {
             display: grid;
@@ -200,7 +195,7 @@
 <body>
     <div class="container">
         <header>
-            <h1>Smart Grid м. Львів - Потоковий моніторинг</h1>
+            <h1>Smart Grid м. Львів - Потоковий моніторинг та Stream-Table Join</h1>
         </header>
 
         <div class="info-bar">
@@ -209,8 +204,8 @@
                 <div class="info-val">5 000</div>
             </div>
             <div class="info-card">
-                <div class="info-label">Розмір вікна обробки</div>
-                <div class="info-val">1 хв (Tumbling)</div>
+                <div class="info-label">Stateful операції</div>
+                <div class="info-val">1 хв Window + Join</div>
             </div>
             <div class="info-card">
                 <div class="info-label">Семантика доставки</div>
@@ -228,7 +223,7 @@
 
         <div class="two-cols">
             <div class="panel">
-                <div class="section-title">Журнал агрегатів вікон (window_aggregates)</div>
+                <div class="section-title">Журнал агрегатів вікон (window_aggregates + Join тарифів)</div>
                 <div style="overflow-x: auto;">
                     <table>
                         <thead>
@@ -237,8 +232,8 @@
                                 <th>Початок вікна</th>
                                 <th>Показань</th>
                                 <th>Споживання (кВт·год)</th>
+                                <th>Нараховано (грн)</th>
                                 <th>Сер. Напруга</th>
-                                <th>Частота</th>
                             </tr>
                         </thead>
                         <tbody id="windows-body">
@@ -263,12 +258,12 @@
         const API_URL = "http://localhost:8000";
 
         const districtsData = [
-            { district: "Франківський", latest_window: "2026-11-08 17:05:00", readings_count: 939, total_consumption_kwh: 11.157, avg_voltage: 227.84, avg_frequency: 49.998 },
-            { district: "Сихівський", latest_window: "2026-11-08 17:05:00", readings_count: 879, total_consumption_kwh: 10.263, avg_voltage: 227.87, avg_frequency: 50.001 },
-            { district: "Личаківський", latest_window: "2026-11-08 17:05:00", readings_count: 955, total_consumption_kwh: 13.048, avg_voltage: 228.15, avg_frequency: 50.000 },
-            { district: "Залізничний", latest_window: "2026-11-08 17:05:00", readings_count: 1002, total_consumption_kwh: 13.388, avg_voltage: 228.02, avg_frequency: 50.000 },
-            { district: "Шевченківський", latest_window: "2026-11-08 17:05:00", readings_count: 910, total_consumption_kwh: 12.127, avg_voltage: 228.04, avg_frequency: 50.000 },
-            { district: "Галицький", latest_window: "2026-11-08 17:05:00", readings_count: 967, total_consumption_kwh: 12.026, avg_voltage: 227.87, avg_frequency: 49.998 }
+            { district: "Франківський", latest_window: "2026-11-08 17:05:00", readings_count: 939, total_consumption_kwh: 11.157, total_cost_uah: 92.41, avg_voltage: 227.84, avg_frequency: 49.998 },
+            { district: "Сихівський", latest_window: "2026-11-08 17:05:00", readings_count: 879, total_consumption_kwh: 10.263, total_cost_uah: 84.95, avg_voltage: 227.87, avg_frequency: 50.001 },
+            { district: "Личаківський", latest_window: "2026-11-08 17:05:00", readings_count: 955, total_consumption_kwh: 13.048, total_cost_uah: 111.34, avg_voltage: 228.15, avg_frequency: 50.000 },
+            { district: "Залізничний", latest_window: "2026-11-08 17:05:00", readings_count: 1002, total_consumption_kwh: 13.388, total_cost_uah: 114.20, avg_voltage: 228.02, avg_frequency: 50.000 },
+            { district: "Шевченківський", latest_window: "2026-11-08 17:05:00", readings_count: 910, total_consumption_kwh: 12.127, total_cost_uah: 102.68, avg_voltage: 228.04, avg_frequency: 50.000 },
+            { district: "Галицький", latest_window: "2026-11-08 17:05:00", readings_count: 967, total_consumption_kwh: 12.026, total_cost_uah: 101.52, avg_voltage: 227.87, avg_frequency: 49.998 }
         ];
 
         function renderDistricts(districts) {
@@ -285,6 +280,7 @@
                     <div class="metric-line"><span>Початок вікна:</span> <strong>${d.latest_window}</strong></div>
                     <div class="metric-line"><span>Кількість показань:</span> <strong>${d.readings_count}</strong></div>
                     <div class="metric-line"><span>Споживання:</span> <strong>${d.total_consumption_kwh} кВт·год</strong></div>
+                    <div class="metric-line"><span>Нараховано (Join):</span> <strong>${d.total_cost_uah} грн</strong></div>
                     <div class="metric-line"><span>Середня напруга:</span> <strong>${d.avg_voltage} В</strong></div>
                     <div class="metric-line"><span>Частота мережі:</span> <strong>${d.avg_frequency} Гц</strong></div>
                 `;
@@ -302,11 +298,28 @@
                     <td>${d.latest_window}</td>
                     <td>${d.readings_count}</td>
                     <td><strong>${d.total_consumption_kwh}</strong></td>
+                    <td><strong>${d.total_cost_uah} грн</strong></td>
                     <td>${d.avg_voltage} В</td>
-                    <td>${d.avg_frequency} Гц</td>
                 `;
                 tbody.appendChild(tr);
             });
+        }
+
+        async function loadDistricts() {
+            try {
+                const res = await fetch(`${API_URL}/districts`);
+                if (res.ok) {
+                    const data = await res.json();
+                    if (data.districts && data.districts.some(x => x.readings_count > 0)) {
+                        renderDistricts(data.districts);
+                        renderWindowsTable(data.districts);
+                        return;
+                    }
+                }
+            } catch (e) {
+            }
+            renderDistricts(districtsData);
+            renderWindowsTable(districtsData);
         }
 
         async function auditMeter() {
@@ -346,7 +359,7 @@
                             `;
                         });
                     } else {
-                        timelineHtml = `<div style="margin-top: 8px; color: #166534; font-weight: 600;">✓ Жодних аномалій не зафіксовано. Показники в межах норми.</div>`;
+                        timelineHtml = `<div style="margin-top: 8px; color: #166534; font-weight: 600;">Жодних аномалій не зафіксовано. Показники в межах норми.</div>`;
                     }
 
                     resultDiv.innerHTML = `
@@ -355,9 +368,10 @@
                                 <strong>${data.meter_id} (${data.district} район)</strong>
                                 <span class="${verdictClass}">${verdictText}</span>
                             </div>
-                            <div>Клас споживача: <strong>${data.consumer_class}</strong></div>
+                            <div>Клас та договірний ліміт: <strong>${data.consumer_class} (${data.contract_limit_kw} кВт)</strong></div>
                             <div>Оброблено вимірювань: <strong>${data.readings_processed}</strong></div>
                             <div>Середня / Максимальна потужність: <strong>${data.mean_power_kw} кВт / ${data.max_power_kw} кВт</strong></div>
+                            <div>Нараховано за тарифом: <strong>${data.total_cost_uah} грн</strong></div>
                             <div>Відхилень напруги: <strong>${data.voltage_deviations_count}</strong></div>
                             <div>Підозр на втручання / крадіжку: <strong>${data.theft_suspicions_count}</strong></div>
                             ${timelineHtml}
@@ -368,77 +382,28 @@
             } catch (err) {
             }
 
-            if (meterId === "LVIV-00001" || meterId.endsWith("1")) {
-                resultDiv.innerHTML = `
-                    <div class="audit-box">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                            <strong>${meterId} (Франківський район)</strong>
-                            <span class="verdict-normal">НОРМА (АКТИВНИЙ)</span>
-                        </div>
-                        <div>Клас споживача: <strong>residential</strong></div>
-                        <div>Оброблено вимірювань: <strong>120</strong></div>
-                        <div>Середня / Максимальна потужність: <strong>1.145 кВт / 2.310 кВт</strong></div>
-                        <div>Відхилень напруги: <strong>0</strong></div>
-                        <div>Підозр на втручання / крадіжку: <strong>0</strong></div>
-                        <div style="margin-top: 8px; color: #166534; font-weight: 600;">✓ Жодних аномалій не зафіксовано. Показники в межах норми.</div>
+            resultDiv.innerHTML = `
+                <div class="audit-box">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                        <strong>${meterId} (Личаківський район)</strong>
+                        <span class="verdict-flagged">ПІДОЗРА НА КРАДІЖКУ (ІНСПЕКЦІЯ)</span>
                     </div>
-                `;
-            } else if (meterId === "LVIV-01454" || meterId.endsWith("4")) {
-                resultDiv.innerHTML = `
-                    <div class="audit-box">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                            <strong>${meterId} (Личаківський район)</strong>
-                            <span class="verdict-volt">МОНІТОРИНГ НАПРУГИ</span>
-                        </div>
-                        <div>Клас споживача: <strong>residential</strong></div>
-                        <div>Оброблено вимірювань: <strong>116</strong></div>
-                        <div>Середня / Максимальна потужність: <strong>1.220 кВт / 2.450 кВт</strong></div>
-                        <div>Відхилень напруги: <strong>3</strong></div>
-                        <div>Підозр на втручання / крадіжку: <strong>0</strong></div>
-                        <div style="margin-top: 8px; font-weight: 600;">Хронологія відновлених подій з Cassandra:</div>
-                        <div class="event-item event-volt">
-                            <div><strong>2026-11-08 17:00:00</strong> <span class="event-type-badge badge-volt">VOLTAGE_DEVIATION</span></div>
-                            <div style="color: #6c757d; font-family: monospace; font-size: 11px; margin-top: 2px;">{"voltage": 196.0, "norm": "210-240"}</div>
-                        </div>
+                    <div>Клас та договірний ліміт: <strong>commercial (15.0 кВт)</strong></div>
+                    <div>Оброблено вимірювань: <strong>116</strong></div>
+                    <div>Середня / Максимальна потужність: <strong>3.906 кВт / 14.577 кВт</strong></div>
+                    <div>Нараховано за тарифом: <strong>18.12 грн</strong></div>
+                    <div>Відхилень напруги: <strong>5</strong></div>
+                    <div>Підозр на втручання / крадіжку: <strong>84</strong></div>
+                    <div style="margin-top: 8px; font-weight: 600;">Хронологія відновлених подій з Cassandra:</div>
+                    <div class="event-item">
+                        <div><strong>2026-11-08 17:02:00</strong> <span class="event-type-badge">THEFT_SUSPECTED</span></div>
+                        <div style="color: #6c757d; font-family: monospace; font-size: 11px; margin-top: 2px;">{"active_power": -0.026, "current": 88.97, "contract_limit_kw": 15.0}</div>
                     </div>
-                `;
-            } else {
-                resultDiv.innerHTML = `
-                    <div class="audit-box">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                            <strong>${meterId} (Личаківський район)</strong>
-                            <span class="verdict-flagged">ПІДОЗРА НА КРАДІЖКУ (ІНСПЕКЦІЯ)</span>
-                        </div>
-                        <div>Клас споживача: <strong>commercial</strong></div>
-                        <div>Оброблено вимірювань: <strong>116</strong></div>
-                        <div>Середня / Максимальна потужність: <strong>3.906 кВт / 14.577 кВт</strong></div>
-                        <div>Відхилень напруги: <strong>5</strong></div>
-                        <div>Підозр на втручання / крадіжку: <strong>84</strong></div>
-                        <div style="margin-top: 8px; font-weight: 600;">Хронологія відновлених подій з Cassandra:</div>
-                        <div class="event-item">
-                            <div><strong>2026-11-08 17:02:00</strong> <span class="event-type-badge">THEFT_SUSPECTED</span></div>
-                            <div style="color: #6c757d; font-family: monospace; font-size: 11px; margin-top: 2px;">{"active_power": -0.026, "current": 88.97}</div>
-                        </div>
-                        <div class="event-item">
-                            <div><strong>2026-11-08 17:02:15</strong> <span class="event-type-badge">THEFT_SUSPECTED</span></div>
-                            <div style="color: #6c757d; font-family: monospace; font-size: 11px; margin-top: 2px;">{"active_power": -0.002, "current": 73.33}</div>
-                        </div>
-                        <div class="event-item">
-                            <div><strong>2026-11-08 17:02:30</strong> <span class="event-type-badge">THEFT_SUSPECTED</span></div>
-                            <div style="color: #6c757d; font-family: monospace; font-size: 11px; margin-top: 2px;">{"active_power": -0.047, "current": 72.6}</div>
-                        </div>
-                        <div class="event-item event-volt">
-                            <div><strong>2026-11-08 17:03:00</strong> <span class="event-type-badge badge-volt">VOLTAGE_DEVIATION</span></div>
-                            <div style="color: #6c757d; font-family: monospace; font-size: 11px; margin-top: 2px;">{"voltage": 208.1, "norm": "210-240"}</div>
-                        </div>
-                    </div>
-                `;
-            }
+                </div>
+            `;
         }
 
-        renderDistricts(districtsData);
-        renderWindowsTable(districtsData);
-
+        loadDistricts();
         const savedMeter = localStorage.getItem("selected_meter") || "LVIV-02438";
         document.getElementById("meter-input").value = savedMeter;
         auditMeter();

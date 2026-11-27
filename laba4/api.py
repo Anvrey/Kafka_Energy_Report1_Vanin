@@ -1,6 +1,6 @@
 import json
 import urllib.parse
-from datetime import datetime, timezone
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from cassandra.cluster import Cluster
 from cassandra.policies import DCAwareRoundRobinPolicy
@@ -51,7 +51,7 @@ class BillingApiHandler(BaseHTTPRequestHandler):
         if path == "/":
             self._send_json({
                 "service": "Lviv Smart Grid Streaming Billing API",
-                "variant": "4-A (Tumbling Windows 1 min + Event Sourcing)",
+                "variant": "4A Tumbling Windows 1 min, Stream Table Join, Event Sourcing",
                 "endpoints": [
                     "/events?district=Франківський&limit=50",
                     "/replay?meter_id=LVIV-00001",
@@ -122,10 +122,12 @@ class BillingApiHandler(BaseHTTPRequestHandler):
                 "meter_id": meter_id,
                 "district": district,
                 "consumer_class": prof.consumer_class,
+                "contract_limit_kw": getattr(prof, "contract_limit_kw", 5.0),
                 "readings_processed": prof.readings_count,
                 "mean_power_kw": prof.mean_power,
                 "max_power_kw": prof.max_power,
                 "std_power_kw": prof.std_power,
+                "total_cost_uah": getattr(prof, "total_cost_uah", 0.0),
                 "total_events_in_journal": len(meter_events),
                 "voltage_deviations_count": prof.voltage_events,
                 "theft_suspicions_count": prof.theft_events,
@@ -138,7 +140,7 @@ class BillingApiHandler(BaseHTTPRequestHandler):
             district = params.get("district", ["Франківський"])[0]
             rows = sess.execute(
                 "SELECT district_name, window_start, readings_count, total_consumption_kwh, "
-                "avg_voltage, min_voltage, max_voltage, avg_frequency "
+                "total_cost_uah, contract_overloads, avg_voltage, min_voltage, max_voltage, avg_frequency "
                 "FROM lviv_streaming.window_aggregates "
                 "WHERE district_name = %s "
                 "LIMIT 20",
@@ -151,6 +153,8 @@ class BillingApiHandler(BaseHTTPRequestHandler):
                     "window_start": str(r.window_start),
                     "readings_count": r.readings_count,
                     "total_consumption_kwh": r.total_consumption_kwh,
+                    "total_cost_uah": getattr(r, "total_cost_uah", 0.0),
+                    "contract_overloads": getattr(r, "contract_overloads", 0),
                     "avg_voltage": r.avg_voltage,
                     "min_voltage": r.min_voltage,
                     "max_voltage": r.max_voltage,
@@ -172,10 +176,12 @@ class BillingApiHandler(BaseHTTPRequestHandler):
                 "meter_id": prof.meter_id,
                 "district_name": prof.district_name,
                 "consumer_class": prof.consumer_class,
+                "contract_limit_kw": getattr(prof, "contract_limit_kw", 5.0),
                 "readings_count": prof.readings_count,
                 "mean_power": prof.mean_power,
                 "std_power": prof.std_power,
                 "max_power": prof.max_power,
+                "total_cost_uah": getattr(prof, "total_cost_uah", 0.0),
                 "voltage_events": prof.voltage_events,
                 "theft_events": prof.theft_events,
                 "last_seen": str(prof.last_seen),
@@ -198,6 +204,8 @@ class BillingApiHandler(BaseHTTPRequestHandler):
                         "latest_window": str(w_row.window_start),
                         "readings_count": w_row.readings_count,
                         "total_consumption_kwh": w_row.total_consumption_kwh,
+                        "total_cost_uah": getattr(w_row, "total_cost_uah", 0.0),
+                        "contract_overloads": getattr(w_row, "contract_overloads", 0),
                         "avg_voltage": w_row.avg_voltage,
                         "avg_frequency": w_row.avg_frequency,
                     })
@@ -207,6 +215,8 @@ class BillingApiHandler(BaseHTTPRequestHandler):
                         "latest_window": "N/A",
                         "readings_count": 0,
                         "total_consumption_kwh": 0.0,
+                        "total_cost_uah": 0.0,
+                        "contract_overloads": 0,
                         "avg_voltage": 230.0,
                         "avg_frequency": 50.0,
                     })
@@ -222,14 +232,13 @@ class BillingApiHandler(BaseHTTPRequestHandler):
 def run():
     server_address = ("", PORT)
     httpd = HTTPServer(server_address, BillingApiHandler)
-    print(f"Lviv Smart Grid Billing API слухає порт {PORT}...")
+    print(f"Lviv Smart Grid Billing API слухає порт {PORT}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\nЗупинка API сервера")
+        print("Зупинка API сервера")
         httpd.server_close()
 
 
 if __name__ == "__main__":
     run()
-
