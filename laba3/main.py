@@ -22,15 +22,15 @@ class PerformanceTester:
 
     def measure_query(self, query_str, params_list, iterations=50):
         stmt = self.session.prepare(query_str)
-        # Попередній розігрів кешу перед заміром
+        # Попередній розігрів кешу перед вимірюванням
         for p in params_list:
-            list(self.session.execute(stmt, p))
+            list(self.session.execute(stmt, p, timeout=30.0))
 
         latencies = []
         for _ in range(iterations):
             t0 = time.perf_counter()
             for p in params_list:
-                rows = list(self.session.execute(stmt, p))
+                rows = list(self.session.execute(stmt, p, timeout=30.0))
                 _ = len(rows)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             latencies.append(dt_ms)
@@ -49,6 +49,23 @@ def get_tariff_zone(hour):
     elif 7 <= hour < 17 or 21 <= hour < 23:
         return "day"
     return "night"
+
+
+def generate_slot_values(rng, t_zone, slot_idx):
+    if t_zone == "peak":
+        pwr = round(rng.uniform(2.5, 5.2), 2)
+        pf = round(rng.uniform(0.74, 0.89), 3)
+    elif t_zone == "day":
+        pwr = round(rng.uniform(1.0, 3.4), 2)
+        pf = round(rng.uniform(0.85, 0.98), 3)
+    else:
+        pwr = round(rng.uniform(0.20, 0.90), 2)
+        pf = round(rng.uniform(0.80, 0.91), 3)
+    freq = round(50.0 + rng.uniform(-0.16, 0.16), 3)
+    if slot_idx % 30 == 0:
+        freq = round(rng.choice([49.75, 50.23]), 3)
+    volt = round(227.5 + rng.uniform(-7.5, 8.5), 1)
+    return pwr, pf, freq, volt
 
 
 def parse_tablestats(keyspace, table):
@@ -98,6 +115,7 @@ def parse_tablestats(keyspace, table):
 def main():
     cluster = Cluster(["127.0.0.1"])
     session = cluster.connect("lviv_smart_grid_opt")
+    session.default_timeout = 30.0
     print("Підключено до Cassandra, keyspace: lviv_smart_grid_opt")
 
     for tbl in [
@@ -122,7 +140,12 @@ def main():
         "Шевченківський",
         "Галицький",
     ]
-    devices = [f"LVIV_METER_{i:03d}" for i in range(1, 13)]
+    # По 2 опорні лічильники у кожному з 6 районів міста
+    meters_by_district = {
+        dist: [f"LVIV_METER_{d_idx * 2 + m + 1:03d}" for m in range(2)]
+        for d_idx, dist in enumerate(districts)
+    }
+    total_meters = sum(len(v) for v in meters_by_district.values())
 
     prep_simple = session.prepare(
         "INSERT INTO telemetry_simple "
@@ -151,175 +174,165 @@ def main():
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
 
-    rng = random.Random(42)
     start_time = datetime(2026, 9, 6, 0, 0, 0)
     days_count = 30
-    slots_per_hour = 120  # кожні 30 секунд
-    total_generated = days_count * 24 * slots_per_hour * len(devices)
+    slots_per_hour = 120
+    batch_rows_limit = 60
+    total_generated = days_count * 24 * slots_per_hour * total_meters
     print(
-        f"Модель генерації: {days_count} діб, інтервал 30 с, 12 опорних лічильників, "
-        f"повний потік {total_generated} записів"
+        f"Модель генерації: {days_count} діб, інтервал 30 с, {total_meters} лічильників у 6 районах, "
+        f"обсяг потоку для кожної схеми {total_generated} записів"
     )
 
-    t0 = time.perf_counter()
-    simple_exec_list = []
+    # Завантаження повного потоку 1 036 800 записів у Simple Wide Row
+    rng = random.Random(42)
+    simple_rows = 0
+    simple_batches = 0
+    simple_write_sec = 0.0
+    simple_chunk = []
+
     for day_idx in range(days_count):
         day_base = start_time + timedelta(days=day_idx)
         for hour in range(24):
             hour_base = day_base + timedelta(hours=hour)
             t_zone = get_tariff_zone(hour)
-            batch = BatchStatement(batch_type=BatchType.UNLOGGED)
-            for s in range(slots_per_hour):
-                ts = hour_base + timedelta(seconds=30 * s)
-                if t_zone == "peak":
-                    pwr = round(rng.uniform(2.6, 5.2), 2)
-                    pf = round(rng.uniform(0.74, 0.88), 3)
-                elif t_zone == "day":
-                    pwr = round(rng.uniform(1.1, 3.4), 2)
-                    pf = round(rng.uniform(0.86, 0.98), 3)
-                else:
-                    pwr = round(rng.uniform(0.25, 0.90), 2)
-                    pf = round(rng.uniform(0.80, 0.90), 3)
-                freq = round(50.0 + rng.uniform(-0.18, 0.18), 3)
-                if s % 25 == 0:
-                    freq = round(rng.choice([49.74, 50.24]), 3)
-                volt = round(228.0 + rng.uniform(-8.0, 9.0), 1)
-                batch.add(
-                    prep_simple,
-                    ("LVIV_METER_001", ts, "Франківський", pwr, pf, freq, volt, t_zone),
-                )
-            simple_exec_list.append((batch, ()))
-    execute_concurrent(session, simple_exec_list, concurrency=24)
-    simple_batches = len(simple_exec_list)
-    simple_sec = time.perf_counter() - t0
-    simple_rows = days_count * 24 * slots_per_hour
-    simple_wps = int(simple_rows / simple_sec)
-    simple_batch_ms = round((simple_sec * 1000.0) / simple_batches, 2)
+            for dist in districts:
+                for dev_id in meters_by_district[dist]:
+                    for half in range(0, slots_per_hour, batch_rows_limit):
+                        batch = BatchStatement(batch_type=BatchType.UNLOGGED)
+                        for s in range(half, half + batch_rows_limit):
+                            ts = hour_base + timedelta(seconds=30 * s)
+                            pwr, pf, freq, volt = generate_slot_values(rng, t_zone, s)
+                            batch.add(prep_simple, (dev_id, ts, dist, pwr, pf, freq, volt, t_zone))
+                            simple_rows += 1
+                        simple_chunk.append((batch, ()))
+                        simple_batches += 1
+        if (day_idx + 1) % 5 == 0:
+            t0 = time.perf_counter()
+            execute_concurrent(session, simple_chunk, concurrency=24)
+            simple_write_sec += time.perf_counter() - t0
+            simple_chunk.clear()
 
-    t0 = time.perf_counter()
+    simple_wps = int(simple_rows / simple_write_sec)
+    simple_batch_ms = round((simple_write_sec * 1000.0) / simple_batches, 2)
+    print(f"  [1/4] telemetry_simple завантажено: {simple_rows} рядків за {simple_write_sec:.2f} с")
+
+    # Завантаження повного потоку 1 036 800 записів у Hourly Bucketing LZ4 та ZSTD
+    rng = random.Random(42)
     hourly_rows = 0
-    lz4_batches_list = []
-    zstd_batches_list = []
+    hourly_batches = 0
+    hourly_write_sec = 0.0
+    lz4_chunk = []
+    zstd_chunk = []
 
     for day_idx in range(days_count):
         day_base = start_time + timedelta(days=day_idx)
         for hour in range(24):
             bucket_hr = day_base + timedelta(hours=hour)
             t_zone = get_tariff_zone(hour)
-            for d_idx, dist in enumerate(districts):
-                dev_id = devices[d_idx]
-                batch_lz4 = BatchStatement(batch_type=BatchType.UNLOGGED)
-                batch_zstd = BatchStatement(batch_type=BatchType.UNLOGGED)
-                # По 30 вимірювань на годину в кожному районі
-                for s in range(30):
-                    ts = bucket_hr + timedelta(seconds=120 * s)
-                    if t_zone == "peak":
-                        pwr = round(rng.uniform(2.5, 5.1), 2)
-                        pf = round(rng.uniform(0.75, 0.89), 3)
-                    elif t_zone == "day":
-                        pwr = round(rng.uniform(1.0, 3.3), 2)
-                        pf = round(rng.uniform(0.85, 0.98), 3)
-                    else:
-                        pwr = round(rng.uniform(0.20, 0.85), 2)
-                        pf = round(rng.uniform(0.80, 0.91), 3)
-                    freq = round(50.0 + rng.uniform(-0.16, 0.16), 3)
-                    if s % 10 == 0:
-                        freq = round(rng.choice([49.75, 50.23]), 3)
-                    volt = round(227.5 + rng.uniform(-7.5, 8.5), 1)
-                    row_vals = (dist, bucket_hr, ts, dev_id, pwr, pf, freq, volt, t_zone)
-                    batch_lz4.add(prep_hourly, row_vals)
-                    batch_zstd.add(prep_hourly_zstd, row_vals)
-                    hourly_rows += 1
-                lz4_batches_list.append((batch_lz4, ()))
-                zstd_batches_list.append(batch_zstd)
+            for dist in districts:
+                for dev_id in meters_by_district[dist]:
+                    for half in range(0, slots_per_hour, batch_rows_limit):
+                        b_lz4 = BatchStatement(batch_type=BatchType.UNLOGGED)
+                        b_zstd = BatchStatement(batch_type=BatchType.UNLOGGED)
+                        for s in range(half, half + batch_rows_limit):
+                            ts = bucket_hr + timedelta(seconds=30 * s)
+                            pwr, pf, freq, volt = generate_slot_values(rng, t_zone, s)
+                            vals = (dist, bucket_hr, ts, dev_id, pwr, pf, freq, volt, t_zone)
+                            b_lz4.add(prep_hourly, vals)
+                            b_zstd.add(prep_hourly_zstd, vals)
+                            hourly_rows += 1
+                        lz4_chunk.append((b_lz4, ()))
+                        zstd_chunk.append((b_zstd, ()))
+                        hourly_batches += 1
+        if (day_idx + 1) % 5 == 0:
+            t0 = time.perf_counter()
+            execute_concurrent(session, lz4_chunk, concurrency=24)
+            hourly_write_sec += time.perf_counter() - t0
+            lz4_chunk.clear()
 
-    execute_concurrent(session, lz4_batches_list, concurrency=24)
-    hourly_batches = len(lz4_batches_list)
-    hourly_sec = time.perf_counter() - t0
-    hourly_wps = int(hourly_rows / hourly_sec)
-    hourly_batch_ms = round((hourly_sec * 1000.0) / hourly_batches, 2)
+            execute_concurrent(session, zstd_chunk, concurrency=24)
+            zstd_chunk.clear()
+            if day_idx + 1 == 15:
+                subprocess.run(["nodetool", "flush", "lviv_smart_grid_opt", "telemetry_hourly_zstd"], check=False)
 
-    half_zstd = len(zstd_batches_list) // 2
-    execute_concurrent(session, [(b, ()) for b in zstd_batches_list[:half_zstd]], concurrency=32)
-    subprocess.run(["nodetool", "flush", "lviv_smart_grid_opt", "telemetry_hourly_zstd"], check=False)
-    execute_concurrent(session, [(b, ()) for b in zstd_batches_list[half_zstd:]], concurrency=32)
+    hourly_wps = int(hourly_rows / hourly_write_sec)
+    hourly_batch_ms = round((hourly_write_sec * 1000.0) / hourly_batches, 2)
+    print(f"  [2/4] telemetry_hourly та telemetry_hourly_zstd завантажено: по {hourly_rows} рядків")
 
-    t0 = time.perf_counter()
-    daily_batches = 0
+    # Завантаження повного потоку 1 036 800 записів у Daily Bucketing та таблицю агрегатів
+    rng = random.Random(42)
     daily_rows = 0
+    daily_batches = 0
     agg_rows = 0
-    daily_exec_list = []
-    agg_exec_list = []
+    daily_write_sec = 0.0
+    daily_chunk = []
+    agg_chunk = []
 
     for day_idx in range(days_count):
         day_base = start_time + timedelta(days=day_idx)
         b_date = day_base.date()
-        for d_idx, dist in enumerate(districts):
-            dev_id = devices[d_idx]
-            zone_stats = {
+        zone_by_dist = {
+            dist: {
                 "night": {"p": [], "pf": [], "f": []},
                 "day": {"p": [], "pf": [], "f": []},
                 "peak": {"p": [], "pf": [], "f": []},
             }
-            for hour in range(24):
-                hour_base = day_base + timedelta(hours=hour)
-                t_zone = get_tariff_zone(hour)
-                batch_d = BatchStatement(batch_type=BatchType.UNLOGGED)
-                for s in range(30):
-                    ts = hour_base + timedelta(seconds=120 * s)
-                    if t_zone == "peak":
-                        pwr = round(rng.uniform(2.5, 5.1), 2)
-                        pf = round(rng.uniform(0.75, 0.89), 3)
-                    elif t_zone == "day":
-                        pwr = round(rng.uniform(1.0, 3.3), 2)
-                        pf = round(rng.uniform(0.85, 0.98), 3)
-                    else:
-                        pwr = round(rng.uniform(0.20, 0.85), 2)
-                        pf = round(rng.uniform(0.80, 0.91), 3)
-                    freq = round(50.0 + rng.uniform(-0.15, 0.15), 3)
-                    volt = round(228.0 + rng.uniform(-7.0, 8.0), 1)
-                    batch_d.add(
-                        prep_daily,
-                        (dist, b_date, ts, dev_id, pwr, pf, freq, volt, t_zone),
-                    )
-                    zone_stats[t_zone]["p"].append(pwr)
-                    zone_stats[t_zone]["pf"].append(pf)
-                    zone_stats[t_zone]["f"].append(freq)
-                    daily_rows += 1
-                daily_exec_list.append((batch_d, ()))
-                daily_batches += 1
+            for dist in districts
+        }
+        for hour in range(24):
+            hour_base = day_base + timedelta(hours=hour)
+            t_zone = get_tariff_zone(hour)
+            for dist in districts:
+                for dev_id in meters_by_district[dist]:
+                    for half in range(0, slots_per_hour, batch_rows_limit):
+                        b_daily = BatchStatement(batch_type=BatchType.UNLOGGED)
+                        for s in range(half, half + batch_rows_limit):
+                            ts = hour_base + timedelta(seconds=30 * s)
+                            pwr, pf, freq, volt = generate_slot_values(rng, t_zone, s)
+                            b_daily.add(prep_daily, (dist, b_date, ts, dev_id, pwr, pf, freq, volt, t_zone))
+                            zone_by_dist[dist][t_zone]["p"].append(pwr)
+                            zone_by_dist[dist][t_zone]["pf"].append(pf)
+                            zone_by_dist[dist][t_zone]["f"].append(freq)
+                            daily_rows += 1
+                        daily_chunk.append((b_daily, ()))
+                        daily_batches += 1
 
-            for tz, st in zone_stats.items():
+        for dist in districts:
+            for tz, st in zone_by_dist[dist].items():
                 p_list = st["p"]
                 avg_p = round(sum(p_list) / len(p_list), 2)
                 max_p = round(max(p_list), 2)
                 min_p = round(min(p_list), 2)
-                tot_kwh = round(sum(p_list) * (2.0 / 60.0), 2)
+                # Інтервал 30 секунд дорівнює 1/120 години
+                tot_kwh = round(sum(p_list) * (30.0 / 3600.0), 2)
                 avg_pf = round(sum(st["pf"]) / len(st["pf"]), 3)
                 avg_f = round(sum(st["f"]) / len(st["f"]), 3)
-                agg_exec_list.append(
-                    (
-                        prep_agg,
-                        (dist, b_date, tz, avg_p, max_p, min_p, tot_kwh, avg_pf, avg_f, len(p_list)),
-                    )
+                agg_chunk.append(
+                    (prep_agg, (dist, b_date, tz, avg_p, max_p, min_p, tot_kwh, avg_pf, avg_f, len(p_list)))
                 )
                 agg_rows += 1
 
-    execute_concurrent(session, daily_exec_list, concurrency=32)
-    execute_concurrent(session, agg_exec_list, concurrency=32)
+        if (day_idx + 1) % 5 == 0:
+            t0 = time.perf_counter()
+            execute_concurrent(session, daily_chunk, concurrency=24)
+            execute_concurrent(session, agg_chunk, concurrency=24)
+            daily_write_sec += time.perf_counter() - t0
+            daily_chunk.clear()
+            agg_chunk.clear()
 
-    daily_sec = time.perf_counter() - t0
-    daily_wps = int((daily_rows + agg_rows) / daily_sec)
-    daily_batch_ms = round((daily_sec * 1000.0) / daily_batches, 2)
+    daily_wps = int((daily_rows + agg_rows) / daily_write_sec)
+    daily_batch_ms = round((daily_write_sec * 1000.0) / daily_batches, 2)
+    print(f"  [3/4] telemetry_daily завантажено: {daily_rows} сирих + {agg_rows} агрегованих рядків")
 
     print("\nТаблиця 2. Пропускна здатність запису (Write Throughput):")
     print(
         f"  Simple Wide Row:  {simple_wps} зап/с, середня затримка батчу {simple_batch_ms:.2f} мс "
-        f"(записано {simple_rows} рядків в 1 партицію)"
+        f"(записано {simple_rows} рядків у 12 партицій)"
     )
     print(
         f"  Hourly Bucketing: {hourly_wps} зап/с, середня затримка батчу {hourly_batch_ms:.2f} мс "
-        f"(записано {hourly_rows} рядків + 2 MV)"
+        f"(записано {hourly_rows} рядків у 4320 партицій + 2 MV)"
     )
     print(
         f"  Daily + Aggr:     {daily_wps} зап/с, середня затримка батчу {daily_batch_ms:.2f} мс "
@@ -328,16 +341,17 @@ def main():
 
     subprocess.run(["nodetool", "flush", "lviv_smart_grid_opt"], check=False)
     subprocess.run(["nodetool", "compact", "lviv_smart_grid_opt", "telemetry_hourly_zstd"], check=False)
+    subprocess.run(["nodetool", "compact", "lviv_smart_grid_opt", "telemetry_simple"], check=False)
 
     tester = PerformanceTester(session)
     target_dist = "Франківський"
-    last_day = datetime(2026, 10, 5, 0, 0, 0)
+    dist_meters = meters_by_district[target_dist]
     last_hour = datetime(2026, 10, 5, 23, 0, 0)
     last_date = date(2026, 10, 5)
 
     q1_simple = tester.measure_query(
         "SELECT * FROM telemetry_simple WHERE device_id = ? LIMIT 100",
-        [("LVIV_METER_001",)],
+        [(dist_meters[0],)],
     )
     q1_hourly = tester.measure_query(
         "SELECT * FROM telemetry_hourly WHERE district_name = ? AND bucket_hour = ? LIMIT 100",
@@ -354,7 +368,7 @@ def main():
 
     q2_simple = tester.measure_query(
         "SELECT * FROM telemetry_simple WHERE device_id = ? AND recorded_at >= ? AND recorded_at <= ?",
-        [("LVIV_METER_001", t_range_start, t_range_end)],
+        [(m, t_range_start, t_range_end) for m in dist_meters],
     )
     q2_hourly = tester.measure_query(
         "SELECT * FROM telemetry_hourly WHERE district_name = ? AND bucket_hour = ?",
@@ -373,7 +387,7 @@ def main():
     q3_simple = tester.measure_query(
         "SELECT tariff_zone, active_power, power_factor, frequency FROM telemetry_simple "
         "WHERE device_id = ? AND recorded_at >= ? AND recorded_at <= ?",
-        [("LVIV_METER_001", day_start, day_end)],
+        [(m, day_start, day_end) for m in dist_meters],
     )
     q3_hourly = tester.measure_query(
         "SELECT tariff_zone, active_power, power_factor, frequency FROM telemetry_hourly "
@@ -405,7 +419,7 @@ def main():
     q4_freq_no_mv = tester.measure_query(
         "SELECT * FROM telemetry_hourly WHERE frequency > ? ALLOW FILTERING",
         [(50.20,)],
-        iterations=10,
+        iterations=5,
     )
     q4_freq_mv = tester.measure_query(
         "SELECT * FROM mv_frequency_alerts WHERE district_name = ? AND bucket_hour = ? AND frequency > ?",
@@ -418,7 +432,7 @@ def main():
     q4_tariff_no_mv = tester.measure_query(
         "SELECT * FROM telemetry_hourly WHERE tariff_zone = ? ALLOW FILTERING",
         [("peak",)],
-        iterations=10,
+        iterations=5,
     )
     q4_tariff_mv = tester.measure_query(
         "SELECT * FROM mv_tariff_zone WHERE district_name = ? AND bucket_hour = ? AND tariff_zone = ?",
@@ -472,7 +486,7 @@ def main():
     zstd_gb_year = round(raw_gb_year * st_zstd["compression_ratio"], 2)
     ttl_90d_zstd_gb = round(zstd_gb_year * (90.0 / 365.0), 2)
 
-    print("\nПідсумок ")
+    print("\nПідсумок:")
     print(f"  Обсяг таблиці з LZ4Compressor:  {lz4_kb} КБ (коефіцієнт {st_hourly['compression_ratio']:.3f})")
     print(f"  Обсяг таблиці з ZstdCompressor: {zstd_kb} КБ (коефіцієнт {st_zstd['compression_ratio']:.3f})")
     print(f"  Додаткова економія ZSTD порівняно з LZ4: {zstd_saving_pct}%")
